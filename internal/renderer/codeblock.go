@@ -436,6 +436,9 @@ type placedCodeLine struct {
 	Continuation bool
 }
 
+// codeBlockGap is the space above and below a code block.
+const codeBlockGap = 4.0
+
 func (r *renderer) renderCode(lang, code string, info codeBlockInfo) {
 	code = normalizeCodeNewlines(code)
 	if code == "" {
@@ -455,7 +458,7 @@ func (r *renderer) renderCode(lang, code string, info codeBlockInfo) {
 		})
 	}
 
-	r.pdf.Ln(4)
+	r.pdf.Ln(codeBlockGap)
 	r.pdf.SetFont(monoFontFamily, "", codeFontSize)
 	cellW := r.pdf.GetStringWidth("0")
 	boxX := marginLeft + codeBoxInset
@@ -466,7 +469,7 @@ func (r *renderer) renderCode(lang, code string, info codeBlockInfo) {
 
 	r.pdf.SetTextColor(0, 0, 0)
 	r.pdf.SetFont(defFontFamily, "", fontSize)
-	r.pdf.Ln(4)
+	r.pdf.Ln(codeBlockGap)
 }
 
 // ensureRoom starts a new page when h millimetres do not fit above the bottom
