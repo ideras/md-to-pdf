@@ -5,12 +5,12 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
+	"regexp"
 	"strings"
-	"unicode"
 
 	"codeberg.org/go-pdf/fpdf"
 	"github.com/alecthomas/chroma/v2"
-	"github.com/alecthomas/chroma/v2/lexers"
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
@@ -66,11 +66,43 @@ type Header struct {
 	LogoPNG []byte
 }
 
+// Warning describes content that could not be rendered faithfully. Warnings
+// identify where the problem is but never quote the document's text.
+type Warning struct {
+	Code     string
+	Location string
+	Message  string
+}
+
+// WarningUnsupportedCharacters is the Code of a warning about characters the
+// PDF fonts cannot draw.
+const WarningUnsupportedCharacters = "unsupported-characters"
+
 // Options configure a single renderer invocation.
 type Options struct {
 	Fonts      []FontRole
 	TableStyle TableStyle
 	Header     Header
+
+	// PageNumbers prints "Page N of M" inside the bottom margin of every page.
+	PageNumbers bool
+	// SourceLineOffset is the number of source lines removed before src, so
+	// warnings report line numbers in the original document.
+	SourceLineOffset int
+	// Warn receives warnings in document order. It may be nil.
+	Warn func(Warning)
+
+	// codeTrace, when set, receives the geometry of every drawn code line.
+	codeTrace func(placedCodeLine)
+	// headingTrace, when set, receives the final position of every heading.
+	headingTrace func(placedHeading)
+}
+
+// placedHeading records where a heading starts, for layout tests.
+type placedHeading struct {
+	Level int
+	Page  int
+	Y     float64
 }
 
 // Render converts Markdown source to PDF and writes it to w.
@@ -135,6 +167,16 @@ func Render(src []byte, w io.Writer, options Options) (err error) {
 		currentStyle:    inlineStyle{fontFamily: "default"},
 		tableStyle:      options.TableStyle,
 		header:          options.Header,
+		lineOffset:      options.SourceLineOffset,
+		warnFn:          options.Warn,
+		codeTrace:       options.codeTrace,
+		headingTrace:    options.headingTrace,
+	}
+	if options.PageNumbers {
+		// The footer sits inside the bottom margin, below the auto page-break
+		// trigger, so body text can never overlap the page number.
+		pdf.AliasNbPages(pageCountAlias)
+		pdf.SetFooterFunc(r.drawPageFooter)
 	}
 	// Repeat the company header on every page. homeMode stays false so fpdf
 	// keeps the cursor where the header left it (just below the divider)
@@ -189,6 +231,13 @@ type renderer struct {
 	blockquoteDepth     int
 	blockquoteStartY    float64
 	blockquoteStartPage int
+
+	// Diagnostics.
+	lineOffset     int
+	warnFn         func(Warning)
+	codeTrace      func(placedCodeLine)
+	headingTrace   func(placedHeading)
+	codeBlockCount int
 }
 
 type listState struct {
@@ -352,7 +401,7 @@ func (r *renderer) walk(n ast.Node, entering bool) (ast.WalkStatus, error) {
 func headingContainsEmoji(n *ast.Heading, src []byte) bool {
 	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
 		if text, ok := child.(*ast.Text); ok {
-			for _, r := range string(text.Segment.Value(src)) {
+			for _, r := range decodeMarkdownText(text.Segment.Value(src)) {
 				if emoji.IsEmojiRune(r) {
 					return true
 				}
@@ -386,6 +435,8 @@ func (r *renderer) handleHeading(node *ast.Heading, entering bool) {
 	if headingContainsEmoji(node, r.src) {
 		need += 4.5 // space for the emoji image
 	}
+	// Keep the heading with the beginning of its content.
+	need = math.Max(need, r.headingKeepHeight(node))
 	_, brkMargin := r.pdf.GetAutoPageBreak()
 	_, pageH := r.pdf.GetPageSize()
 	if r.pdf.GetY()+need > pageH-brkMargin {
@@ -394,7 +445,91 @@ func (r *renderer) handleHeading(node *ast.Heading, entering bool) {
 	if y := r.pdf.GetY(); y > marginTop+0.5 {
 		r.pdf.Ln(fontMM(headingSize) * 0.5)
 	}
+	if r.headingTrace != nil {
+		r.headingTrace(placedHeading{Level: node.Level, Page: r.pdf.PageNo(), Y: r.pdf.GetY()})
+	}
 	r.pdf.SetFont(defFontFamily, "B", headingSize)
+}
+
+// maxKeepWithNext caps the space reserved for keeping a heading with its
+// content, so a heading near the page bottom moves to the next page only when a
+// reasonable amount of its content would otherwise be left behind.
+const maxKeepWithNext = 90.0
+
+// headingKeepHeight estimates the vertical space needed to keep h on the same
+// page as the start of the content that follows it: two lines of most blocks, or
+// the first lines of a code block together with a short paragraph introducing
+// it. Directly nested headings (a section heading followed by a sub-heading) are
+// chained.
+func (r *renderer) headingKeepHeight(h *ast.Heading) float64 {
+	total := r.headingOwnHeight(h)
+	next := h.NextSibling()
+	for ; next != nil && next.Kind() == ast.KindThematicBreak; next = next.NextSibling() {
+		total += 8
+	}
+	switch b := next.(type) {
+	case nil:
+	case *ast.Heading:
+		total += r.headingKeepHeight(b)
+	case *ast.FencedCodeBlock, *ast.CodeBlock:
+		total += r.codeHeadHeight(b)
+	case *ast.Paragraph:
+		height := r.paragraphHeight(b)
+		if intro := b.NextSibling(); height <= maxIntroLines*lineHeight && isCodeBlock(intro) {
+			total += height + r.codeHeadHeight(intro)
+		} else {
+			total += math.Min(height, 2*lineHeight)
+		}
+	default:
+		total += 2 * lineHeight
+	}
+	return math.Min(total, maxKeepWithNext)
+}
+
+// maxIntroLines is the longest paragraph, including the space after it, that
+// counts as the introduction of the code block that follows.
+const maxIntroLines = 5
+
+func isCodeBlock(n ast.Node) bool {
+	return n != nil && (n.Kind() == ast.KindFencedCodeBlock || n.Kind() == ast.KindCodeBlock)
+}
+
+func (r *renderer) headingOwnHeight(h *ast.Heading) float64 {
+	size := 16.0 - float64(h.Level)*2
+	if size < fontSize {
+		size = fontSize
+	}
+	own := fontMM(size) * 2.5
+	if headingContainsEmoji(h, r.src) {
+		own += 4.5
+	}
+	return own
+}
+
+// paragraphHeight estimates a paragraph's height from its explicit line breaks.
+func (r *renderer) paragraphHeight(p *ast.Paragraph) float64 {
+	lines := 1
+	_ = ast.Walk(p, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if t, ok := n.(*ast.Text); ok && entering && (t.HardLineBreak() || t.SoftLineBreak()) {
+			lines++
+		}
+		return ast.WalkContinue, nil
+	})
+	return float64(lines+1) * lineHeight
+}
+
+// codeHeadHeight is the space needed for the first lines of a code block. An
+// empty block draws no box and needs none.
+func (r *renderer) codeHeadHeight(n ast.Node) float64 {
+	text := r.collectCodeText(n)
+	if text == "" {
+		return 0
+	}
+	lines := strings.Count(text, "\n") + 1
+	if lines > 3 {
+		lines = 3
+	}
+	return 4 + float64(lines)*lineHeight
 }
 
 func (r *renderer) handleParagraph(entering bool) {
@@ -458,7 +593,7 @@ func (r *renderer) handleBlockquote(node *ast.Blockquote, entering bool) {
 // --- inline handlers ---
 
 func (r *renderer) handleText(node *ast.Text) {
-	raw := string(node.Segment.Value(r.src))
+	raw := r.textOf(node)
 	// Don't skip empty nodes: a hard line break (two trailing spaces in Markdown)
 	// is represented as Text("") with HardLineBreak()==true.
 	if raw == "" && !node.HardLineBreak() {
@@ -496,6 +631,16 @@ func (r *renderer) handleText(node *ast.Text) {
 		// Soft line break: honor the source newline as a visible line break.
 		r.pdf.Ln(lineHeight)
 	}
+}
+
+// textOf returns the displayed text of a Markdown text node: backslash escapes
+// and character references are resolved unless the node is raw.
+func (r *renderer) textOf(node *ast.Text) string {
+	value := node.Segment.Value(r.src)
+	if node.IsRaw() {
+		return string(value)
+	}
+	return decodeMarkdownText(value)
 }
 
 // renderStyledText writes a single inline run and, when it fits on the
@@ -675,28 +820,44 @@ func (r *renderer) handleListItem(n ast.Node, entering bool) {
 
 // --- code block handlers ---
 
+var fenceTitleRE = regexp.MustCompile(`\btitle="([^"]*)"`)
+
 func (r *renderer) handleFencedCodeBlock(node *ast.FencedCodeBlock) {
-	lang := string(node.Language(r.src))
-	code := r.collectCodeText(node)
-	if code == "" {
-		return
-	}
-	if lang != "" {
-		if r.renderHighlightedCode(lang, code) {
-			return
-		}
-	}
-	r.renderPlainCode(code)
+	r.renderCode(string(node.Language(r.src)), r.collectCodeText(node), r.codeBlockInfo(node))
 }
 
 func (r *renderer) handleCodeBlock(node *ast.CodeBlock) {
-	code := r.collectCodeText(node)
-	if code == "" {
-		return
-	}
-	r.renderPlainCode(code)
+	r.renderCode("", r.collectCodeText(node), r.codeBlockInfo(node))
 }
 
+// codeBlockInfo gathers what warnings need to point at a code block: its
+// number, the title="..." fence attribute and its source line.
+func (r *renderer) codeBlockInfo(node ast.Node) codeBlockInfo {
+	r.codeBlockCount++
+	info := codeBlockInfo{index: r.codeBlockCount}
+	if fenced, ok := node.(*ast.FencedCodeBlock); ok && fenced.Info != nil {
+		seg := fenced.Info.Segment
+		if m := fenceTitleRE.FindSubmatch(r.src[seg.Start:seg.Stop]); m != nil {
+			info.title = string(m[1])
+		}
+	}
+	if lines := node.Lines(); lines.Len() > 0 {
+		info.firstLine = r.sourceLine(lines.At(0).Start)
+	}
+	return info
+}
+
+// sourceLine converts a byte offset in src to a line number in the original
+// document (accounting for removed front matter).
+func (r *renderer) sourceLine(offset int) int {
+	if offset > len(r.src) {
+		offset = len(r.src)
+	}
+	return r.lineOffset + 1 + bytes.Count(r.src[:offset], []byte("\n"))
+}
+
+// collectCodeText returns the literal text of a code block. The line break that
+// ends the last line is not part of the text; blank lines before it are.
 func (r *renderer) collectCodeText(node ast.Node) string {
 	lines := node.Lines()
 	if lines.Len() == 0 {
@@ -707,178 +868,26 @@ func (r *renderer) collectCodeText(node ast.Node) string {
 		line := lines.At(i)
 		buf.Write(line.Value(r.src))
 	}
-	return strings.TrimRight(buf.String(), "\n\r")
+	return strings.TrimSuffix(strings.TrimSuffix(buf.String(), "\n"), "\r")
 }
 
-func (r *renderer) renderHighlightedCode(lang, code string) bool {
-	lexer := lexers.Get(lang)
-	if lexer == nil {
-		return false
-	}
-	lexer = chroma.Coalesce(lexer)
-	it, err := lexer.Tokenise(nil, code)
-	if err != nil {
-		return false
-	}
-	tokens := it.Tokens()
-	if len(tokens) == 0 {
-		return false
-	}
-
-	r.pdf.Ln(4)
-	r.pdf.SetFont(monoFontFamily, "", fontSize-2)
-	r.pdf.SetFillColor(248, 249, 250)
-	r.pdf.SetDrawColor(233, 236, 239)
-
-	// Group tokens into lines by splitting on newlines.
-	// A single chroma token may contain newlines embedded, and tokens
-	// are typically one word/operator each (GAS lexer: "mul", "  ", "$s0", ...).
-	// We split every token on "\n": the parts before go on the current line,
-	// each newline starts the next line, and trailing empty strings after the
-	// final newline are ignored (no spurious blank lines).
-	var line []chroma.Token
-	for _, token := range tokens {
-		parts := strings.Split(token.Value, "\n")
-		for i, part := range parts {
-			if i > 0 {
-				// Newline separator: flush the current line
-				r.renderCodeLine(line)
-				line = nil
-			}
-			if part != "" || i < len(parts)-1 {
-				// Non-empty part → add to current line
-				// Empty part in middle (from "\n" at start) → skip
-				if part != "" {
-					line = append(line, chroma.Token{Type: token.Type, Value: part})
-				}
-			}
-		}
-	}
-	if len(line) > 0 {
-		r.renderCodeLine(line)
-	}
-
-	r.pdf.SetTextColor(0, 0, 0)
-	r.pdf.SetFont(defFontFamily, "", fontSize)
-	r.pdf.Ln(4)
-	return true
-}
-
-type highlightedCodeRune struct {
-	value     rune
-	tokenType chroma.TokenType
-}
-
-// wrapCodeTokens splits one highlighted source line into visual lines that fit
-// inside maxWidth. Token types are retained so syntax colours survive wrapping.
-func (r *renderer) wrapCodeTokens(tokens []chroma.Token, maxWidth float64) [][]chroma.Token {
-	var runes []highlightedCodeRune
-	for _, token := range tokens {
-		text := strings.ReplaceAll(sanitizePDFText(token.Value), "\r", "")
-		for _, value := range text {
-			runes = append(runes, highlightedCodeRune{value: value, tokenType: token.Type})
-		}
-	}
-	if len(runes) == 0 {
-		return [][]chroma.Token{{}}
-	}
-
-	group := func(values []highlightedCodeRune) []chroma.Token {
-		if len(values) == 0 {
-			return nil
-		}
-		grouped := make([]chroma.Token, 0, len(values))
-		for _, value := range values {
-			if len(grouped) == 0 || grouped[len(grouped)-1].Type != value.tokenType {
-				grouped = append(grouped, chroma.Token{Type: value.tokenType})
-			}
-			grouped[len(grouped)-1].Value += string(value.value)
-		}
-		return grouped
-	}
-
-	var lines [][]chroma.Token
-	for len(runes) > 0 {
-		width := 0.0
-		breakAt := -1
-		overflowAt := len(runes)
-		for i, value := range runes {
-			if unicode.IsSpace(value.value) {
-				breakAt = i
-			}
-			runeWidth := r.pdf.GetStringWidth(string(value.value))
-			if width+runeWidth > maxWidth {
-				overflowAt = i
-				if overflowAt == 0 {
-					overflowAt = 1
-				}
-				break
-			}
-			width += runeWidth
-		}
-
-		if overflowAt == len(runes) {
-			lines = append(lines, group(runes))
-			break
-		}
-
-		lineEnd, nextStart := overflowAt, overflowAt
-		if breakAt > 0 && breakAt <= overflowAt {
-			// Exclude the whitespace used as the visual-line separator, matching
-			// fpdf's normal Write wrapping behaviour.
-			lineEnd, nextStart = breakAt, breakAt+1
-		}
-		lines = append(lines, group(runes[:lineEnd]))
-		runes = runes[nextStart:]
-	}
-	return lines
-}
-
-func (r *renderer) renderCodeLine(tokens []chroma.Token) {
-	x := marginLeft + 4
-	blockWidth := r.width - 8
-
-	// Wrap before drawing so every visual line receives its own background.
-	// Letting Write wrap implicitly paints only the first source line's Rect.
-	for _, line := range r.wrapCodeTokens(tokens, blockWidth) {
-		y := r.pdf.GetY()
-		_, brkMargin := r.pdf.GetAutoPageBreak()
-		_, pageH := r.pdf.GetPageSize()
-		if y+lineHeight > pageH-brkMargin {
-			r.pdf.AddPage()
-			y = r.pdf.GetY()
-		}
-
-		r.pdf.SetFillColor(248, 249, 250)
-		r.pdf.Rect(x, y, blockWidth, lineHeight, "F")
-		r.pdf.SetXY(x, y)
-		for _, token := range line {
-			rr, gg, bb := tokenColor(token.Type)
-			r.pdf.SetTextColor(rr, gg, bb)
-			r.pdf.Write(lineHeight, token.Value)
-		}
-		r.pdf.SetXY(x, y+lineHeight)
+func (r *renderer) warn(w Warning) {
+	if r.warnFn != nil {
+		r.warnFn(w)
 	}
 }
 
-func (r *renderer) renderPlainCode(code string) {
-	if code == "" {
-		return
-	}
+// pageCountAlias stands for the total number of pages until the document is
+// complete. fpdf replaces it everywhere, including in document text, so it is
+// made of private-use characters instead of fpdf's default "{nb}".
+const pageCountAlias = "\uF8F0\uF8F1"
 
-	r.pdf.Ln(4)
-	r.pdf.SetFont(monoFontFamily, "", fontSize-2)
-	r.pdf.SetFillColor(248, 249, 250)
-	r.pdf.SetDrawColor(233, 236, 239)
-
-	for _, line := range strings.Split(code, "\n") {
-		line = sanitizePDFText(strings.TrimSuffix(line, "\r"))
-		r.pdf.SetX(marginLeft + 4)
-		r.pdf.CellFormat(r.width-8, lineHeight, line, "", 1, "L", true, 0, "")
-	}
-
-	r.pdf.SetFont(defFontFamily, "", fontSize)
-	r.pdf.Ln(4)
+// drawPageFooter prints "Page N of M" centred inside the bottom margin.
+func (r *renderer) drawPageFooter() {
+	r.pdf.SetFont(defFontFamily, "", 8)
+	r.pdf.SetTextColor(110, 115, 120)
+	r.pdf.SetXY(marginLeft, -13)
+	r.pdf.CellFormat(r.width, 5, fmt.Sprintf("Page %d of %s", r.pdf.PageNo(), pageCountAlias), "", 0, "C", false, 0, "")
 }
 
 // tokenColor maps chroma token types to PDF RGB colours.
