@@ -1,8 +1,13 @@
 package renderer
 
 import (
+	"math"
+	"slices"
+	"sort"
 	"strings"
+	"unicode"
 
+	"github.com/yuin/goldmark/ast"
 	extast "github.com/yuin/goldmark/extension/ast"
 
 	"github.com/ideras/md-to-pdf/internal/emoji"
@@ -19,7 +24,8 @@ type cellSegment struct {
 	mono       bool
 	color      *[3]int
 	background *[3]int
-	fontFamily string // empty means inherited/default
+	fontFamily string  // empty means inherited/default
+	scale      float64 // font-size factor inside <sub>/<sup>; 0 means full size
 }
 
 func (seg cellSegment) style() inlineStyle {
@@ -41,7 +47,7 @@ func cellSegmentFromStyle(text string, mono bool, style inlineStyle) cellSegment
 }
 
 func sameCellStyle(a, b cellSegment) bool {
-	return a.mono == b.mono && sameInlineStyle(a.style(), b.style())
+	return a.mono == b.mono && a.scale == b.scale && sameInlineStyle(a.style(), b.style())
 }
 
 // appendText remains a convenient unstyled helper for table tests and callers.
@@ -52,6 +58,7 @@ func (c *tableCell) appendStyledText(s string, style inlineStyle) {
 		return
 	}
 	seg := cellSegmentFromStyle(s, false, style)
+	seg.scale = c.scriptScale()
 	if n := len(c.segments); n > 0 && sameCellStyle(c.segments[n-1], seg) {
 		c.segments[n-1].text += s
 		return
@@ -67,6 +74,7 @@ func (c *tableCell) appendStyledCode(s string, style inlineStyle) {
 		return
 	}
 	seg := cellSegmentFromStyle(s, true, style)
+	seg.scale = c.scriptScale()
 	if n := len(c.segments); n > 0 && sameCellStyle(c.segments[n-1], seg) {
 		c.segments[n-1].text += s
 		return
@@ -75,9 +83,28 @@ func (c *tableCell) appendStyledCode(s string, style inlineStyle) {
 }
 
 type tableCell struct {
-	segments []cellSegment
-	align    string // "L", "C", "R"
-	isHeader bool
+	segments    []cellSegment
+	align       string // "L", "C", "R"
+	isHeader    bool
+	scriptDepth int // number of <sub>/<sup> tags currently open in the cell
+}
+
+// nestScript tracks an opening or closing <sub>/<sup> tag. The depth belongs to
+// the cell, so a tag left open cannot shrink the text of the cells after it.
+func (c *tableCell) nestScript(closing bool) {
+	if !closing {
+		c.scriptDepth++
+	} else if c.scriptDepth > 0 {
+		c.scriptDepth--
+	}
+}
+
+// scriptScale is the font-size factor of text buffered now; 0 means full size.
+func (c *tableCell) scriptScale() float64 {
+	if c.scriptDepth == 0 {
+		return 0
+	}
+	return math.Pow(scriptFontScale, float64(c.scriptDepth))
 }
 
 type tableRow struct {
@@ -88,47 +115,84 @@ type tableData struct {
 	rows      []tableRow
 	alignMode string // alignment for the full table
 	colWidths []float64
+	// headingsAbove is the space taken by the headings directly above the table,
+	// which have to stay on the page where the table starts.
+	headingsAbove float64
 	// repeatedHeaderPages records the page numbers on which the table's header
 	// row was re-drawn after a page break. Test seam for page-span diagnostics.
 	repeatedHeaderPages []int
 }
 
-// wrapTableRowCells pre-wraps every cell of a row to compute wrapped line
-// segments and the row's line count.
-func (r *renderer) wrapTableRowCells(row tableRow, numCols int, colWidths []float64, cellPadX float64) ([][][]cellSegment, int) {
-	wrappedSegsByCol := make([][][]cellSegment, numCols)
-	maxLines := 1
-	for colIdx := 0; colIdx < numCols; colIdx++ {
-		var cell tableCell
-		if colIdx < len(row.cells) {
-			cell = row.cells[colIdx]
-		}
-
-		if cell.isHeader {
-			r.pdf.SetFont(defFontFamily, "B", r.tableBodyFontSize())
-		} else {
-			r.pdf.SetFont(defFontFamily, "", r.tableBodyFontSize())
-		}
-		lineSegs := r.wrapCellSegments(&cell, colWidths[colIdx]-2*cellPadX)
-		wrappedSegsByCol[colIdx] = lineSegs
-		if len(lineSegs) > maxLines {
-			maxLines = len(lineSegs)
-		}
-	}
-	return wrappedSegsByCol, maxLines
+// tableLayout is the geometry shared by all rows of a table.
+type tableLayout struct {
+	numCols      int
+	colWidths    []float64
+	xStart       float64
+	cellPadX     float64
+	cellPadY     float64
+	lineH        float64
+	headerIdx    int // index of the header row, -1 without one
+	header       wrappedTableRow
+	headerH      float64 // 0 without a header row
+	repeatHeader bool    // redraw the header on continuation pages
 }
 
-// drawTableRowCells paints one table row at rowY from pre-wrapped line
-// segments. rowIdx drives the alternating row background for body cells;
-// header cells always use the header fill.
-func (r *renderer) drawTableRowCells(row tableRow, wrappedSegsByCol [][][]cellSegment, rowY, rowH float64, xStart float64, colWidths []float64, cellPadX, cellPadY float64, numCols int, rowIdx int) {
-	x := xStart
-	for colIdx := 0; colIdx < numCols; colIdx++ {
-		var cell tableCell
-		if colIdx < len(row.cells) {
-			cell = row.cells[colIdx]
-		}
+func (l *tableLayout) rowHeight(lines int) float64 {
+	return float64(lines)*l.lineH + 2*l.cellPadY
+}
 
+func (l *tableLayout) totalWidth() float64 {
+	total := 0.0
+	for _, w := range l.colWidths {
+		total += w
+	}
+	return total
+}
+
+// wrappedTableRow is a table row whose cells are wrapped to the column widths.
+type wrappedTableRow struct {
+	tableRow
+	idx       int
+	lines     [][][]cellSegment // per column, per line
+	lineCount int               // lines of the tallest cell, at least 1
+}
+
+// placedTableLine records where one wrapped line of a table cell was drawn. It
+// exists so tests can check pagination without parsing the PDF.
+type placedTableLine struct {
+	Page           int
+	Row, Col, Line int
+	Y, H           float64
+	Text           string
+}
+
+func (row *tableRow) cell(col int) tableCell {
+	if col < len(row.cells) {
+		return row.cells[col]
+	}
+	return tableCell{}
+}
+
+// wrapTableRow wraps every cell of row idx to its column width.
+func (r *renderer) wrapTableRow(data *tableData, layout *tableLayout, idx int) wrappedTableRow {
+	row := wrappedTableRow{tableRow: data.rows[idx], idx: idx, lines: make([][][]cellSegment, layout.numCols), lineCount: 1}
+	for col := range row.lines {
+		cell := row.cell(col)
+		row.lines[col] = r.wrapCellSegments(&cell, layout.colWidths[col]-2*layout.cellPadX)
+		row.lineCount = max(row.lineCount, len(row.lines[col]))
+	}
+	return row
+}
+
+// drawTableRowLines paints count wrapped lines of a row, beginning with line
+// first, as a box whose top is at y. A row that fits on the page is drawn with
+// one call; a taller one is drawn as one slice per page, and cells that have no
+// lines left stay blank. row.idx drives the alternating background of body
+// cells; header cells always use the header fill.
+func (r *renderer) drawTableRowLines(row wrappedTableRow, layout *tableLayout, first, count int, y float64) {
+	x := layout.xStart
+	for col, width := range layout.colWidths {
+		cell := row.cell(col)
 		if cell.isHeader {
 			r.pdf.SetFont(defFontFamily, "B", r.tableBodyFontSize())
 			r.pdf.SetFillColor(222, 235, 247) // subtle blue header background
@@ -136,7 +200,7 @@ func (r *renderer) drawTableRowCells(row tableRow, wrappedSegsByCol [][][]cellSe
 		} else {
 			r.pdf.SetFont(defFontFamily, "", r.tableBodyFontSize())
 			// Alternate row background — skip for header (uses its own fill)
-			if rowIdx%2 == 0 {
+			if row.idx%2 == 0 {
 				r.pdf.SetFillColor(255, 255, 255)
 			} else {
 				r.pdf.SetFillColor(245, 247, 250)
@@ -149,17 +213,23 @@ func (r *renderer) drawTableRowCells(row tableRow, wrappedSegsByCol [][][]cellSe
 		if r.tableStyle.Borderless {
 			drawMode = "F"
 		}
-		r.pdf.Rect(x, rowY, colWidths[colIdx], rowH, drawMode)
+		r.pdf.Rect(x, y, width, layout.rowHeight(count), drawMode)
 
 		// Cell text (wrapped).
-		textY := rowY + cellPadY
-		innerW := colWidths[colIdx] - 2*cellPadX
-		for _, line := range wrappedSegsByCol[colIdx] {
-			r.drawCellSegmentsLine(x+cellPadX, textY, innerW, cell.align, cell.isHeader, line)
-			textY += r.tableLineHeight()
+		for i := first; i < min(first+count, len(row.lines[col])); i++ {
+			line := row.lines[col][i]
+			lineY := y + layout.cellPadY + float64(i-first)*layout.lineH
+			r.drawCellSegmentsLine(x+layout.cellPadX, lineY, width-2*layout.cellPadX, cell.align, cell.isHeader, line)
+			if r.tableTrace != nil {
+				var text strings.Builder
+				for _, seg := range line {
+					text.WriteString(seg.text)
+				}
+				r.tableTrace(placedTableLine{Page: r.pdf.PageNo(), Row: row.idx, Col: col, Line: i, Y: lineY, H: layout.lineH, Text: text.String()})
+			}
 		}
 
-		x += colWidths[colIdx]
+		x += width
 	}
 }
 
@@ -168,7 +238,8 @@ func (r *renderer) drawTableRowCells(row tableRow, wrappedSegsByCol [][][]cellSe
 func (r *renderer) handleTableEnter(node *extast.Table) {
 	r.inTable = true
 	r.tableData = &tableData{
-		alignMode: "L",
+		alignMode:     "L",
+		headingsAbove: r.headingsAbove(node),
 	}
 }
 
@@ -217,76 +288,31 @@ func (r *renderer) handleTableCellExit() {
 	r.curCell = nil
 }
 
-func (r *renderer) renderTable() {
-	if r.tableData == nil || len(r.tableData.rows) == 0 {
-		return
-	}
+const (
+	// tableGap is the space above and below a table.
+	tableGap = 4.0
 
+	// minSplitLines is the number of lines of a row taller than a page that must
+	// fit below the cursor for the row to start there.
+	minSplitLines = 3
+
+	// layoutTolerance absorbs floating-point error when testing whether
+	// something fits.
+	layoutTolerance = 1e-6
+)
+
+// layoutTable computes the column widths and the other geometry of a table. It
+// returns nil for a table without cells. It changes the current font.
+func (r *renderer) layoutTable(data *tableData) *tableLayout {
 	// Determine column count from the row with the most cells
 	numCols := 0
-	for _, row := range r.tableData.rows {
-		if len(row.cells) > numCols {
-			numCols = len(row.cells)
-		}
+	for _, row := range data.rows {
+		numCols = max(numCols, len(row.cells))
 	}
 	if numCols == 0 {
-		return
+		return nil
 	}
 
-	// Calculate natural and minimum widths per column.
-	// Natural width is content-driven; minimum width protects short columns
-	// (e.g. "Puntaje") from collapsing when another column is very wide.
-	naturalWidths := make([]float64, numCols)
-	minWidths := make([]float64, numCols)
-	for i := range minWidths {
-		minWidths[i] = 12
-	}
-
-	r.pdf.SetFont(defFontFamily, "", r.tableBodyFontSize())
-	for _, row := range r.tableData.rows {
-		for i, cell := range row.cells {
-			// Include cell padding (2 × cellPadX) plus slack so SplitText and
-			// GetStringWidth rounding differences do not force unwanted wraps.
-			// Slack scales with the table's actual body font size: using the
-			// document default font size here balloons narrow numeric columns
-			// when a dense report opts into a smaller table font.
-			// Natural width is measured with the regular body font (code spans
-			// with the mono font) to mirror the pre-segment behaviour.
-			cw := r.cellContentWidth(&cell, false) + fontMM(r.tableBodyFontSize())*3.5
-			if cw > naturalWidths[i] {
-				naturalWidths[i] = cw
-			}
-			if cell.isHeader {
-				// Include cell padding (2 × cellPadX) plus slack so short
-				// headers (e.g. "Puntaje") stay on one line. Measured with
-				// the bold font so the minimum protects the wider bold glyphs.
-				hw := r.cellContentWidth(&cell, true) + fontMM(r.tableBodyFontSize())*4.0
-				if hw > minWidths[i] {
-					minWidths[i] = hw
-				}
-			}
-		}
-	}
-	r.pdf.SetFont(defFontFamily, "", r.tableBodyFontSize())
-	for i := range naturalWidths {
-		if naturalWidths[i] < minWidths[i] {
-			naturalWidths[i] = minWidths[i]
-		}
-	}
-
-	availWidth := r.width - 4
-	colWidths := fitTableColumnWidths(naturalWidths, minWidths, r.tableStyle.ColumnWeights, availWidth)
-	totalWidth := 0.0
-	for _, w := range colWidths {
-		totalWidth += w
-	}
-
-	// Spacing before table
-	r.pdf.Ln(4)
-
-	// Table is left-aligned regardless of width
-	xStart := marginLeft + 2
-	tableEndX := xStart + totalWidth
 	cellPadX := fontMM(fontSize) * 1.0
 	cellPadY := fontMM(fontSize) * 0.5
 	if r.tableStyle.Borderless {
@@ -296,63 +322,173 @@ func (r *renderer) renderTable() {
 		cellPadY = fontMM(r.tableBodyFontSize()) * 0.4
 	}
 
+	// Calculate natural and minimum widths per column.
+	// Natural width is content-driven; minimum width protects short columns
+	// (e.g. "Puntaje") from collapsing when another column is very wide.
+	naturalWidths := make([]float64, numCols)
+	minWidths := make([]float64, numCols)
+	for i := range minWidths {
+		minWidths[i] = minColumnWidth
+	}
+	// Widths that keep the longest word of each column on one line, or at least
+	// the longest part of a word between two break opportunities.
+	wordWidths := make([]float64, numCols)
+	partWidths := make([]float64, numCols)
+
+	for _, row := range data.rows {
+		for i, cell := range row.cells {
+			// Include cell padding (2 × cellPadX) plus slack so rounding
+			// differences do not force unwanted wraps.
+			// Slack scales with the table's actual body font size: using the
+			// document default font size here balloons narrow numeric columns
+			// when a dense report opts into a smaller table font.
+			// Natural width is measured with the regular body font (code spans
+			// with the mono font) to mirror the pre-segment behaviour.
+			cw := r.cellContentWidth(&cell, false) + fontMM(r.tableBodyFontSize())*3.5
+			naturalWidths[i] = max(naturalWidths[i], cw)
+			if cell.isHeader {
+				// Include cell padding (2 × cellPadX) plus slack so short
+				// headers (e.g. "Puntaje") stay on one line. Measured with
+				// the bold font so the minimum protects the wider bold glyphs.
+				hw := r.cellContentWidth(&cell, true) + fontMM(r.tableBodyFontSize())*4.0
+				minWidths[i] = max(minWidths[i], hw)
+				continue
+			}
+			const slack = 0.1
+			word, part := r.longestWordWidths(&cell)
+			wordWidths[i] = max(wordWidths[i], word+2*cellPadX+slack)
+			partWidths[i] = max(partWidths[i], part+2*cellPadX+slack)
+		}
+	}
+
+	availWidth := r.width - 4
+	minWidths = raiseMinimumsForWords(minWidths, wordWidths, partWidths, availWidth)
+	for i := range naturalWidths {
+		naturalWidths[i] = max(naturalWidths[i], minWidths[i])
+	}
+
+	layout := &tableLayout{
+		numCols:   numCols,
+		colWidths: fitTableColumnWidths(naturalWidths, minWidths, r.tableStyle.ColumnWeights, availWidth),
+		xStart:    marginLeft + 2, // left-aligned regardless of width
+		cellPadX:  cellPadX,
+		cellPadY:  cellPadY,
+		lineH:     r.tableLineHeight(),
+		headerIdx: slices.IndexFunc(data.rows, func(row tableRow) bool {
+			return len(row.cells) > 0 && row.cells[0].isHeader
+		}),
+	}
+	if layout.headerIdx >= 0 {
+		layout.header = r.wrapTableRow(data, layout, layout.headerIdx)
+		layout.headerH = layout.rowHeight(layout.header.lineCount)
+	}
+	return layout
+}
+
+// rowStartHeight returns the free space a row needs below the cursor to start
+// there; with less, the row starts on the next page. pageRoom is the height of
+// an empty page. A row that fits on one page is kept whole. A taller one only
+// needs room for its first lines, because it continues on the following pages.
+// The header row also needs room for the start of the row below it, so it is
+// never left alone at the bottom of a page.
+func (r *renderer) rowStartHeight(data *tableData, layout *tableLayout, row wrappedTableRow, pageRoom float64) float64 {
+	if row.idx > layout.headerIdx {
+		pageRoom -= layout.headerH
+	}
+	if row.idx == layout.headerIdx+1 {
+		pageRoom -= data.headingsAbove
+	}
+	height := layout.rowHeight(row.lineCount)
+	if height > pageRoom+layoutTolerance {
+		height = layout.rowHeight(min(row.lineCount, minSplitLines))
+	}
+	if row.idx == layout.headerIdx && row.idx+1 < len(data.rows) {
+		next := r.wrapTableRow(data, layout, row.idx+1)
+		height += r.rowStartHeight(data, layout, next, pageRoom)
+	}
+	return height
+}
+
+func (r *renderer) renderTable() {
+	data := r.tableData
+	if data == nil {
+		return
+	}
+	layout := r.layoutTable(data)
+	if layout == nil {
+		return
+	}
+
+	// Spacing before table
+	r.pdf.Ln(tableGap)
+
 	if !r.tableStyle.Borderless {
 		// Ensure visible borders: set draw colour and line width for the whole table.
 		r.pdf.SetDrawColor(120, 120, 120) // medium gray borders
 		r.pdf.SetLineWidth(0.3)
 	}
 
-	// The table owns its page breaks: the pre-row break check below measures the
-	// complete row height, so fpdf's per-Write automatic break must not fire
-	// mid-row — one cell would otherwise land alone on the next page and leave
-	// every following row stranded at the phantom cursor position.
-	autoBreak, autoBreakMargin := r.pdf.GetAutoPageBreak()
+	// The table owns its page breaks: rows are measured before they are drawn, so
+	// fpdf's per-Write automatic break must not fire mid-row — one cell would
+	// otherwise land alone on the next page and leave every following row
+	// stranded at the phantom cursor position.
+	autoBreak, bottomMargin := r.pdf.GetAutoPageBreak()
 	r.pdf.SetAutoPageBreak(false, 0)
-	defer r.pdf.SetAutoPageBreak(autoBreak, autoBreakMargin)
+	defer r.pdf.SetAutoPageBreak(autoBreak, bottomMargin)
 
-	// The header row (first row with header cells) repeats whenever the table
-	// breaks across pages.
-	headerRowIdx := -1
-	for rowIdx, row := range r.tableData.rows {
-		if len(row.cells) > 0 && row.cells[0].isHeader {
-			headerRowIdx = rowIdx
-			break
+	_, pageH := r.pdf.GetPageSize()
+	top, bottom := r.pageContentTop(), pageH-bottomMargin
+	// A header that takes more than half of the page would leave too little room
+	// for the rows it labels, so it is not repeated.
+	layout.repeatHeader = layout.headerIdx >= 0 && layout.headerH <= (bottom-top)/2
+
+	y := r.pdf.GetY()
+	newPage := func(rowIdx int) {
+		r.pdf.AddPage()
+		y = r.pdf.GetY()
+		// Repeat the header row on the new page so columns stay labelled.
+		if layout.repeatHeader && rowIdx > layout.headerIdx {
+			r.drawTableRowLines(layout.header, layout, 0, layout.header.lineCount, y)
+			y += layout.headerH
+			data.repeatedHeaderPages = append(data.repeatedHeaderPages, r.pdf.PageNo())
 		}
 	}
 
-	for rowIdx, row := range r.tableData.rows {
-		// Determine if this is a header row (first row with isHeader cells)
-		isHeaderRow := len(row.cells) > 0 && row.cells[0].isHeader
+	for rowIdx := range data.rows {
+		row := r.wrapTableRow(data, layout, rowIdx)
 
-		// Pre-wrap each cell to compute dynamic row height.
-		wrappedSegsByCol, maxLines := r.wrapTableRowCells(row, numCols, colWidths, cellPadX)
-		rowH := float64(maxLines)*r.tableLineHeight() + 2*cellPadY
-
-		// Add a page break before the row if needed.
-		rowY := r.pdf.GetY()
-		_, pageH := r.pdf.GetPageSize()
-		if rowY+rowH > pageH-autoBreakMargin {
-			r.pdf.AddPage()
-			rowY = r.pdf.GetY()
-			// Repeat the header row on the new page so columns stay labelled.
-			if headerRowIdx >= 0 && rowIdx > headerRowIdx {
-				headerWrapped, headerMaxLines := r.wrapTableRowCells(r.tableData.rows[headerRowIdx], numCols, colWidths, cellPadX)
-				headerH := float64(headerMaxLines)*r.tableLineHeight() + 2*cellPadY
-				r.drawTableRowCells(r.tableData.rows[headerRowIdx], headerWrapped, rowY, headerH, xStart, colWidths, cellPadX, cellPadY, numCols, headerRowIdx)
-				rowY += headerH
-				r.tableData.repeatedHeaderPages = append(r.tableData.repeatedHeaderPages, r.pdf.PageNo())
+		// Add a page break before the row if needed, unless the page is still
+		// empty: then a break would only leave a blank page behind.
+		if y+r.rowStartHeight(data, layout, row, bottom-top) > bottom+layoutTolerance {
+			if y > top+tableGap+layoutTolerance {
+				newPage(rowIdx)
+			} else {
+				y = top
 			}
 		}
 
-		r.drawTableRowCells(row, wrappedSegsByCol, rowY, rowH, xStart, colWidths, cellPadX, cellPadY, numCols, rowIdx)
-
-		r.pdf.SetXY(xStart, rowY+rowH)
+		// Draw as many lines as the page holds and continue on the next one.
+		for first := 0; first < row.lineCount; {
+			count := row.lineCount - first
+			if y+layout.rowHeight(count) > bottom+layoutTolerance {
+				fit := int((bottom - y - 2*layout.cellPadY + layoutTolerance) / layout.lineH)
+				count = min(count, max(1, fit))
+			}
+			r.drawTableRowLines(row, layout, first, count, y)
+			y += layout.rowHeight(count)
+			first += count
+			if first < row.lineCount {
+				newPage(rowIdx)
+			}
+		}
+		r.pdf.SetXY(layout.xStart, y)
 
 		// Draw a thicker separator line under the header row.
-		if !r.tableStyle.Borderless && isHeaderRow && rowIdx+1 < len(r.tableData.rows) {
+		isHeaderRow := len(row.cells) > 0 && row.cells[0].isHeader
+		if !r.tableStyle.Borderless && isHeaderRow && rowIdx+1 < len(data.rows) {
 			r.pdf.SetDrawColor(80, 90, 100) // darker line under header
 			r.pdf.SetLineWidth(0.6)
-			r.pdf.Line(xStart, rowY+rowH-0.3, tableEndX, rowY+rowH-0.3)
+			r.pdf.Line(layout.xStart, y-0.3, layout.xStart+layout.totalWidth(), y-0.3)
 			// Restore table border style for data rows.
 			r.pdf.SetDrawColor(120, 120, 120)
 			r.pdf.SetLineWidth(0.3)
@@ -368,7 +504,95 @@ func (r *renderer) renderTable() {
 	// leaking table body defaults into following content.
 	r.pdf.SetFontStyle("")
 	r.applyInlineStyle()
-	r.pdf.Ln(4)
+	r.pdf.Ln(tableGap)
+}
+
+// tableStartHeight measures the space a table needs to start on a page: its
+// header row together with the beginning of the first body row.
+func (r *renderer) tableStartHeight(node *extast.Table) float64 {
+	family, style := r.pdf.GetFontFamily(), r.pdf.GetFontStyle()
+	size, _ := r.pdf.GetFontSize()
+	defer r.pdf.SetFont(family, style, size)
+
+	// Collect the cells with a copy of the renderer. Cell text is only buffered,
+	// so nothing is drawn and the state of r does not change.
+	probe := *r
+	probe.warnFn = nil
+	probe.savedSpanStyles = slices.Clone(r.savedSpanStyles)
+	probe.handleTableEnter(node)
+	for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+		_ = ast.Walk(child, probe.walk)
+	}
+
+	layout := probe.layoutTable(probe.tableData)
+	if layout == nil {
+		return 0
+	}
+	_, bottomMargin := r.pdf.GetAutoPageBreak()
+	_, pageH := r.pdf.GetPageSize()
+	first := probe.wrapTableRow(probe.tableData, layout, 0)
+	return tableGap + probe.rowStartHeight(probe.tableData, layout, first, pageH-bottomMargin-r.pageContentTop())
+}
+
+// headingsAbove returns the height of the headings directly above a table and of
+// the gap that separates them from it, or 0 when there is none.
+func (r *renderer) headingsAbove(node *extast.Table) float64 {
+	total := 0.0
+	for prev := node.PreviousSibling(); prev != nil; prev = prev.PreviousSibling() {
+		heading, ok := prev.(*ast.Heading)
+		if !ok {
+			break
+		}
+		total += r.headingOwnHeight(heading)
+	}
+	if total > 0 {
+		total += tableGap
+	}
+	return total
+}
+
+// minColumnWidth is the width below which no column is shrunk.
+const minColumnWidth = 12.0
+
+// raiseMinimumsForWords returns the column minimums raised so that the longest
+// word of each column, e.g. an identifier, stays on one line. wordWidths holds
+// the column width each longest word needs. A word that needs more than an equal
+// share of availWidth would starve the other columns, so for such a column the
+// longest part between two break opportunities (partWidths) is used instead.
+// Columns that need the smallest increase go first, and the minimums never add
+// up to more than availWidth because of the raise.
+func raiseMinimumsForWords(minWidths, wordWidths, partWidths []float64, availWidth float64) []float64 {
+	raised := slices.Clone(minWidths)
+	share := availWidth / float64(len(raised))
+	const reserve = 0.01 // keeps rounding from pushing the sum over availWidth
+	budget := availWidth - reserve
+	for _, w := range raised {
+		budget -= w
+	}
+
+	type increase struct {
+		col   int
+		extra float64
+	}
+	var increases []increase
+	for col, current := range raised {
+		want := wordWidths[col]
+		if want > share {
+			want = partWidths[col]
+		}
+		if want > current && want <= share {
+			increases = append(increases, increase{col, want - current})
+		}
+	}
+	sort.SliceStable(increases, func(a, b int) bool { return increases[a].extra < increases[b].extra })
+	for _, inc := range increases {
+		if inc.extra > budget {
+			break
+		}
+		raised[inc.col] += inc.extra
+		budget -= inc.extra
+	}
+	return raised
 }
 
 // fitTableColumnWidths distributes availWidth across the table's columns.
@@ -387,7 +611,7 @@ func fitTableColumnWidths(naturalWidths, minWidths, columnWeights []float64, ava
 	mins := make([]float64, numCols)
 	naturals := make([]float64, numCols)
 	for i := 0; i < numCols; i++ {
-		m := 12.0
+		m := minColumnWidth
 		if i < len(minWidths) && minWidths[i] > m {
 			m = minWidths[i]
 		}
@@ -569,7 +793,7 @@ func fitTableColumnWidthsByContent(naturalWidths, minWidths []float64, availWidt
 	sumMin := 0.0
 
 	for i := 0; i < numCols; i++ {
-		m := 12.0
+		m := minColumnWidth
 		if i < len(minWidths) && minWidths[i] > m {
 			m = minWidths[i]
 		}
@@ -707,8 +931,14 @@ func (r *renderer) setCellSegFont(mono, isHeader bool) {
 }
 
 func (r *renderer) setCellSegmentFont(seg cellSegment, isHeader bool) {
+	sized := func(size float64) float64 {
+		if seg.scale == 0 {
+			return size
+		}
+		return max(size*seg.scale, minTableFontSize)
+	}
 	if seg.mono {
-		r.pdf.SetFont(monoFontFamily, "", r.tableMonoFontSize())
+		r.pdf.SetFont(monoFontFamily, "", sized(r.tableMonoFontSize()))
 		return
 	}
 	family, ok := r.resolveFontFamily(seg.fontFamily)
@@ -719,7 +949,7 @@ func (r *renderer) setCellSegmentFont(seg cellSegment, isHeader bool) {
 	if isHeader {
 		style = "B"
 	}
-	r.pdf.SetFont(family, style, r.tableBodyFontSize())
+	r.pdf.SetFont(family, style, sized(r.tableBodyFontSize()))
 }
 
 func (r *renderer) cellContentWidth(cell *tableCell, bold bool) float64 {
@@ -765,6 +995,97 @@ func (r *renderer) cellTokenWidth(token cellToken, isHeader bool) float64 {
 	return r.emojiTextWidth(token.segment.text)
 }
 
+// longestWordWidths measures the widest word of a cell and its widest part
+// between two break opportunities (see splitAtPunctuation).
+func (r *renderer) longestWordWidths(cell *tableCell) (word, part float64) {
+	for _, segment := range cell.segments {
+		for _, text := range strings.Split(segment.text, "\n") {
+			line := segment
+			line.text = text
+			for _, token := range tokenizeCellSegment(line) {
+				if token.isSpace {
+					continue
+				}
+				width := r.cellTokenWidth(token, cell.isHeader)
+				word = max(word, width)
+				if width <= part {
+					continue
+				}
+				for _, piece := range splitAtPunctuation(token.segment.text) {
+					token.segment.text = piece
+					part = max(part, r.cellTokenWidth(token, cell.isHeader))
+				}
+			}
+		}
+	}
+	return word, part
+}
+
+// softBreakChars are the characters after which a word that is wider than its
+// column may be broken.
+const softBreakChars = `_:/\.,;-=+&?@|()[]{}<>`
+
+// splitAtPunctuation splits a word after punctuation that joins two parts of an
+// identifier, path, URL or expression: "cv::INTER_AREA." becomes "cv::", "INTER_"
+// and "AREA.". Punctuation stays with the text before it, at the start of the
+// word it stays with the text after it, and decimal numbers are kept together.
+func splitAtPunctuation(word string) []string {
+	isText := func(ch rune) bool { return unicode.IsLetter(ch) || unicode.IsDigit(ch) || unicode.IsMark(ch) }
+	runes := []rune(word)
+	var parts []string
+	start, hasText := 0, false
+	for i, ch := range runes {
+		if isText(ch) {
+			hasText = true
+			continue
+		}
+		if !hasText || i+1 == len(runes) || !isText(runes[i+1]) || !strings.ContainsRune(softBreakChars, ch) {
+			continue
+		}
+		if (ch == '.' || ch == ',') && unicode.IsDigit(runes[i-1]) && unicode.IsDigit(runes[i+1]) {
+			continue
+		}
+		parts = append(parts, string(runes[start:i+1]))
+		start, hasText = i+1, false
+	}
+	return append(parts, string(runes[start:]))
+}
+
+// breakLongWord splits a word that is wider than maxWidth at punctuation, and
+// between characters only where a single part is still too wide. Every character
+// is kept. Other tokens are returned unchanged.
+func (r *renderer) breakLongWord(token cellToken, isHeader bool, maxWidth float64) []cellToken {
+	if token.isSpace || r.cellTokenWidth(token, isHeader) <= maxWidth {
+		return []cellToken{token}
+	}
+	if !token.segment.mono && textContainsEmoji(token.segment.text) {
+		return []cellToken{token}
+	}
+	var tokens []cellToken
+	add := func(text string) {
+		token.segment.text = text
+		tokens = append(tokens, token)
+	}
+	r.setCellSegmentFont(token.segment, isHeader)
+	for _, text := range splitAtPunctuation(sanitizePDFText(token.segment.text)) {
+		if r.pdf.GetStringWidth(text) <= maxWidth {
+			add(text)
+			continue
+		}
+		start, width := 0, 0.0
+		for i, ch := range text {
+			chWidth := r.pdf.GetStringWidth(string(ch))
+			if i > start && width+chWidth > maxWidth {
+				add(text[start:i])
+				start, width = i, 0
+			}
+			width += chWidth
+		}
+		add(text[start:])
+	}
+	return tokens
+}
+
 func (r *renderer) wrapCellSegments(cell *tableCell, maxWidth float64) [][]cellSegment {
 	if len(cell.segments) == 0 {
 		return [][]cellSegment{{}}
@@ -805,7 +1126,9 @@ func (r *renderer) wrapCellSegments(cell *tableCell, maxWidth float64) [][]cellS
 func (r *renderer) wrapRowByWords(isHeader bool, row []cellSegment, maxWidth float64) [][]cellSegment {
 	var tokens []cellToken
 	for _, segment := range row {
-		tokens = append(tokens, tokenizeCellSegment(segment)...)
+		for _, token := range tokenizeCellSegment(segment) {
+			tokens = append(tokens, r.breakLongWord(token, isHeader, maxWidth)...)
+		}
 	}
 	if len(tokens) == 0 {
 		return [][]cellSegment{{}}
@@ -838,22 +1161,6 @@ func (r *renderer) wrapRowByWords(isHeader bool, row []cellSegment, maxWidth flo
 			continue
 		}
 		tokenWidth := r.cellTokenWidth(token, isHeader)
-		if !token.isSpace && tokenWidth > maxWidth {
-			if len(current) > 0 {
-				flush()
-			}
-			if !token.segment.mono && textContainsEmoji(token.segment.text) {
-				lines = append(lines, []cellSegment{token.segment})
-				continue
-			}
-			r.setCellSegmentFont(token.segment, isHeader)
-			for _, part := range r.pdf.SplitText(token.segment.text, maxWidth) {
-				segment := token.segment
-				segment.text = part
-				lines = append(lines, []cellSegment{segment})
-			}
-			continue
-		}
 		if width+tokenWidth > maxWidth && len(current) > 0 {
 			flush()
 			if token.isSpace {

@@ -209,6 +209,19 @@ errors. Warnings are printed to stderr and do not change the exit status.
   highlighter reproduces the source exactly; otherwise (and for unknown languages) the
   block is plain monospace text.
 - **Headings** stay on the same page as the start of the content that follows them.
+- **Tables across pages.** The header row is repeated on every page the table continues
+  on, and is never left at the bottom of a page without a row below it. A row that fits
+  on one page is kept whole. A taller row is split between lines: it starts in the space
+  left on the page and continues on the next ones, and its shorter cells stay blank there.
+- **Long words in table cells** (identifiers, paths, URLs) widen their column, up to an
+  equal share of the table width. A word that still does not fit is broken after
+  punctuation (`cv::` / `INTER_` / `AREA`), and between letters only as a last resort.
+- **`<br>`, `<sub>` and `<sup>`** work in text and in table cells. `<sub>` and `<sup>`
+  reduce the font size to 75% but do not move the baseline.
+- **Closing line.** When a document ends with a `---` rule and a one-line paragraph, such
+  as "Generated on …", the two stay with the content above them instead of taking a page
+  of their own. The space around the rule shrinks and, if needed, the line uses the top of
+  the bottom margin, above the page number. Longer closing paragraphs are not adjusted.
 - **Markdown escapes** in normal text display as CommonMark specifies:
   `\(Análisis\)` shows as `(Análisis)`, `a\. Literales` as `a. Literales`, and `&amp;`
   as `&`. Inline and fenced code stay literal.

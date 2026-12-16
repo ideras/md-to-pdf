@@ -35,6 +35,12 @@ const (
 	// tables stay compact and inline code reads as smaller fixed-width text.
 	tableBodySize = fontSize - 2 // 9 pt — body text inside table cells
 	tableMonoSize = fontSize - 3 // 8 pt — inline code (monospace) inside table cells
+
+	// minTableFontSize is the smallest size used for reduced text in a table.
+	minTableFontSize = 4.0
+
+	// scriptFontScale is the font-size factor applied by each <sub> or <sup>.
+	scriptFontScale = 0.75
 )
 
 var lineHeight = fontMM(fontSize) * 1.6
@@ -96,6 +102,8 @@ type Options struct {
 	codeTrace func(placedCodeLine)
 	// headingTrace, when set, receives the final position of every heading.
 	headingTrace func(placedHeading)
+	// tableTrace, when set, receives the position of every drawn table line.
+	tableTrace func(placedTableLine)
 }
 
 // placedHeading records where a heading starts, for layout tests.
@@ -171,6 +179,7 @@ func Render(src []byte, w io.Writer, options Options) (err error) {
 		warnFn:          options.Warn,
 		codeTrace:       options.codeTrace,
 		headingTrace:    options.headingTrace,
+		tableTrace:      options.tableTrace,
 	}
 	if options.PageNumbers {
 		// The footer sits inside the bottom margin, below the auto page-break
@@ -237,6 +246,7 @@ type renderer struct {
 	warnFn         func(Warning)
 	codeTrace      func(placedCodeLine)
 	headingTrace   func(placedHeading)
+	tableTrace     func(placedTableLine)
 	codeBlockCount int
 }
 
@@ -255,13 +265,11 @@ func (r *renderer) drawCompanyHeader() {
 
 	y := marginTop
 	titleX := marginLeft
-	headerHeight := 12.0
 	if len(r.header.LogoPNG) > 0 {
 		const logoWidth = 20.0
 		r.pdf.RegisterImageOptionsReader("md2pdf-header-logo", fpdf.ImageOptions{ImageType: "PNG"}, bytes.NewReader(r.header.LogoPNG))
 		r.pdf.ImageOptions("md2pdf-header-logo", marginLeft, y, logoWidth, 0, false, fpdf.ImageOptions{ImageType: "PNG"}, 0, "")
 		titleX += logoWidth + 4
-		headerHeight = 24
 	}
 	if r.header.Title != "" {
 		r.pdf.SetFont(defFontFamily, "B", 16)
@@ -270,7 +278,7 @@ func (r *renderer) drawCompanyHeader() {
 		r.pdf.CellFormat(marginLeft+r.width-titleX, 8, r.header.Title, "", 0, "L", false, 0, "")
 	}
 
-	lineY := y + headerHeight
+	lineY := y + r.companyHeaderHeight()
 	r.pdf.SetDrawColor(20, 75, 58)
 	r.pdf.SetLineWidth(0.4)
 	r.pdf.Line(marginLeft, lineY, marginLeft+r.width, lineY)
@@ -278,7 +286,27 @@ func (r *renderer) drawCompanyHeader() {
 	r.pdf.SetLineWidth(0.2)
 	r.pdf.SetTextColor(0, 0, 0)
 	r.pdf.SetFont(defFontFamily, "", fontSize)
-	r.pdf.SetXY(marginLeft, lineY+4)
+	r.pdf.SetXY(marginLeft, r.pageContentTop())
+}
+
+// companyHeaderHeight is the distance from the top margin to the line that
+// closes the company header, or 0 without a header.
+func (r *renderer) companyHeaderHeight() float64 {
+	switch {
+	case len(r.header.LogoPNG) > 0:
+		return 24
+	case r.header.Title != "":
+		return 12
+	}
+	return 0
+}
+
+// pageContentTop is where the content of a new page starts.
+func (r *renderer) pageContentTop() float64 {
+	if height := r.companyHeaderHeight(); height > 0 {
+		return marginTop + height + 4
+	}
+	return marginTop
 }
 
 func (r *renderer) tableBodyFontSize() float64 {
@@ -290,8 +318,8 @@ func (r *renderer) tableBodyFontSize() float64 {
 
 func (r *renderer) tableMonoFontSize() float64 {
 	size := r.tableBodyFontSize() - 1
-	if size < 4 {
-		return 4
+	if size < minTableFontSize {
+		return minTableFontSize
 	}
 	return size
 }
@@ -341,7 +369,7 @@ func (r *renderer) walk(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		}
 	case *ast.ThematicBreak:
 		if entering {
-			r.handleThematicBreak()
+			r.handleThematicBreak(node)
 		}
 	case *ast.TextBlock:
 		// TextBlock wraps inline content in tight list items.
@@ -462,6 +490,9 @@ const maxKeepWithNext = 90.0
 // it. Directly nested headings (a section heading followed by a sub-heading) are
 // chained.
 func (r *renderer) headingKeepHeight(h *ast.Heading) float64 {
+	if height, ok := r.headingsWithTableHeight(h); ok {
+		return height
+	}
 	total := r.headingOwnHeight(h)
 	next := h.NextSibling()
 	for ; next != nil && next.Kind() == ast.KindThematicBreak; next = next.NextSibling() {
@@ -484,6 +515,24 @@ func (r *renderer) headingKeepHeight(h *ast.Heading) float64 {
 		total += 2 * lineHeight
 	}
 	return math.Min(total, maxKeepWithNext)
+}
+
+// headingsWithTableHeight returns the space needed by h, the headings directly
+// nested below it and the start of the table that follows them. ok is false when
+// no table follows. The result is not limited to maxKeepWithNext: a table moves
+// to the next page when its first rows do not fit, and the heading goes with it.
+func (r *renderer) headingsWithTableHeight(h *ast.Heading) (height float64, ok bool) {
+	for {
+		height += r.headingOwnHeight(h)
+		switch next := h.NextSibling().(type) {
+		case *ast.Heading:
+			h = next
+		case *extast.Table:
+			return height + r.tableStartHeight(next), true
+		default:
+			return 0, false
+		}
+	}
 }
 
 // maxIntroLines is the longest paragraph, including the space after it, that
@@ -882,11 +931,15 @@ func (r *renderer) warn(w Warning) {
 // made of private-use characters instead of fpdf's default "{nb}".
 const pageCountAlias = "\uF8F0\uF8F1"
 
+// pageNumberOffset is the distance from the bottom of the page to the top of the
+// page number.
+const pageNumberOffset = 13.0
+
 // drawPageFooter prints "Page N of M" centred inside the bottom margin.
 func (r *renderer) drawPageFooter() {
 	r.pdf.SetFont(defFontFamily, "", 8)
 	r.pdf.SetTextColor(110, 115, 120)
-	r.pdf.SetXY(marginLeft, -13)
+	r.pdf.SetXY(marginLeft, -pageNumberOffset)
 	r.pdf.CellFormat(r.width, 5, fmt.Sprintf("Page %d of %s", r.pdf.PageNo(), pageCountAlias), "", 0, "C", false, 0, "")
 }
 
@@ -975,21 +1028,22 @@ func (r *renderer) handleRawHTML(node *ast.RawHTML) {
 		}
 
 	case "sub", "sup":
+		if r.curCell != nil {
+			// Cell text is drawn later, so the cell records the reduced size.
+			r.curCell.nestScript(closing)
+			return
+		}
 		if !closing {
 			// Push the current font size and shrink to 75%.
 			ptSize, _ := r.pdf.GetFontSize()
 			r.savedFontSizes = append(r.savedFontSizes, ptSize)
-			if r.curCell == nil {
-				r.pdf.SetFontSize(ptSize * 0.75)
-			}
+			r.pdf.SetFontSize(ptSize * scriptFontScale)
 		} else {
 			// Pop and restore the saved font size.
 			if n := len(r.savedFontSizes); n > 0 {
 				prev := r.savedFontSizes[n-1]
 				r.savedFontSizes = r.savedFontSizes[:n-1]
-				if r.curCell == nil {
-					r.pdf.SetFontSize(prev)
-				}
+				r.pdf.SetFontSize(prev)
 			}
 		}
 	}
@@ -1128,11 +1182,94 @@ func (r *renderer) renderEmojiSequence(emojis []rune) {
 
 // --- thematic break ---
 
-func (r *renderer) handleThematicBreak() {
-	r.pdf.Ln(4)
+func (r *renderer) handleThematicBreak(node ast.Node) {
+	above, below := 4.0, 4.0
+	_, bottomMargin := r.pdf.GetAutoPageBreak()
+	_, pageH := r.pdf.GetPageSize()
+	bottom := pageH - bottomMargin
+
+	// A document may end with a rule and one line, such as "Generated on …".
+	// When only that line would go to a new page, keep it here: reduce the space
+	// around the rule and, if that is not enough, use part of the bottom margin.
+	if r.pdf.GetY()+above+below+lineHeight > bottom && r.isClosingLine(node.NextSibling()) {
+		// The space below the previous block counts as space above the rule.
+		y := r.pdf.GetY() - r.trailingGap(node.PreviousSibling())
+		limit := pageH - pageNumberOffset
+		gap := math.Max(bottom-lineHeight-y, 3)
+		gap = math.Min(gap, limit-lineHeight-y)
+		if gap > 0 {
+			// The closing line is the last block, so nothing else is drawn with
+			// the smaller margin.
+			r.pdf.SetAutoPageBreak(true, pageNumberOffset-0.1)
+			r.pdf.SetY(y)
+			// The text has some space above it already, so the rule sits lower.
+			above, below = gap*0.6, gap*0.4
+		}
+	}
+
+	r.pdf.Ln(above)
 	x := marginLeft
 	y := r.pdf.GetY()
 	r.pdf.SetDrawColor(189, 195, 199)
 	r.pdf.Line(x, y, x+r.width, y)
-	r.pdf.Ln(4)
+	r.pdf.Ln(below)
+}
+
+// trailingGap is the empty space that the handler of a block leaves below it.
+func (r *renderer) trailingGap(n ast.Node) float64 {
+	switch n.(type) {
+	case *extast.Table:
+		return tableGap
+	case *ast.FencedCodeBlock, *ast.CodeBlock:
+		if r.collectCodeText(n) != "" { // an empty block draws nothing
+			return codeBlockGap
+		}
+	case *ast.List, *ast.Blockquote:
+		return 2
+	}
+	return 0
+}
+
+// isClosingLine reports whether n is the last block of the document and a
+// paragraph that takes a single line.
+func (r *renderer) isClosingLine(n ast.Node) bool {
+	p, ok := n.(*ast.Paragraph)
+	if !ok || p.NextSibling() != nil || p.Parent().Kind() != ast.KindDocument {
+		return false
+	}
+
+	family, style := r.pdf.GetFontFamily(), r.pdf.GetFontStyle()
+	size, _ := r.pdf.GetFontSize()
+	defer r.pdf.SetFont(family, style, size)
+
+	width, single := 0.0, true
+	_ = ast.Walk(p, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch node := n.(type) {
+		case *ast.RawHTML:
+			single = false // may break the line or change the font
+			return ast.WalkStop, nil
+		case *ast.CodeSpan:
+			r.pdf.SetFont(monoFontFamily, "", fontSize-1)
+			for child := node.FirstChild(); child != nil; child = child.NextSibling() {
+				if t, ok := child.(*ast.Text); ok {
+					width += r.pdf.GetStringWidth(sanitizePDFText(string(t.Segment.Value(r.src))))
+				}
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.Text:
+			if node.SoftLineBreak() || node.HardLineBreak() {
+				single = false
+				return ast.WalkStop, nil
+			}
+			// Bold is the widest style, so the line is never underestimated.
+			r.pdf.SetFont(defFontFamily, "B", fontSize)
+			width += r.emojiTextWidth(r.textOf(node))
+		}
+		return ast.WalkContinue, nil
+	})
+	const slack = 2.0 // space fpdf keeps free at the end of a line
+	return single && width > 0 && width <= r.width-slack
 }
